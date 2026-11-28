@@ -1,1 +1,170 @@
 
+[CmdletBinding()]
+param(
+    [ValidateSet("Low", "Balanced")]
+    [string]$Preset = "Low",
+
+    [ValidateRange(30, 360)]
+    [int]$FrameRateLimit = 240,
+
+    [ValidateRange(0, 100)]
+    [int]$RenderScale = 0,
+
+    [ValidateSet("Fullscreen", "Borderless", "Windowed")]
+    [string]$WindowMode = "Borderless",
+
+    [switch]$VSync,
+
+    [ValidateRange(-1, 3)]
+    [int]$ShadowQuality = -1,
+
+    [ValidateRange(-1, 3)]
+    [int]$TextureQuality = -1,
+
+    [ValidateRange(-1, 3)]
+    [int]$EffectsQuality = -1,
+
+    [switch]$Restore,
+    [switch]$BackupOnly,
+    [switch]$LaunchFortnite
+)
+
+$ErrorActionPreference = "Stop"
+
+$configDir = Join-Path $env:LOCALAPPDATA "FortniteGame\Saved\Config\WindowsClient"
+$configPath = Join-Path $configDir "GameUserSettings.ini"
+$backupDir = Join-Path $env:LOCALAPPDATA "FortniteFPSBoost\Backups"
+
+if ($RenderScale -ne 0 -and ($RenderScale -lt 50 -or $RenderScale -gt 100)) {
+    throw "RenderScale must be 50-100, or 0 to use the selected preset."
+}
+
+if (($Restore -and ($BackupOnly -or $LaunchFortnite)) -or ($BackupOnly -and $LaunchFortnite)) {
+    throw "Restore and backup-only operations cannot be combined with other actions."
+}
+
+function Get-IniSection([string]$Text, [string]$SectionName) {
+    $pattern = "(?ms)^\[" + [regex]::Escape($SectionName) + "\]\r?\n(.*?)(?=^\[|\z)"
+    return [regex]::Match($Text, $pattern)
+}
+
+function Set-IniKey([string]$Text, [string]$SectionName, [string]$Key, [string]$Value) {
+    $section = Get-IniSection $Text $SectionName
+
+    if (-not $section.Success) {
+        $newSection = "`r`n[$SectionName]`r`n$Key=$Value"
+        if ($Text.Length -eq 0) {
+            return "[$SectionName]`r`n$Key=$Value"
+        }
+        return $Text.TrimEnd() + $newSection
+    }
+
+    $sectionText = $section.Value
+    $keyPattern = "(?m)^" + [regex]::Escape($Key) + "=.*$"
+
+    if ([regex]::IsMatch($sectionText, $keyPattern)) {
+        $sectionText = [regex]::Replace(
+            $sectionText,
+            $keyPattern,
+            "$Key=$Value",
+            [Text.RegularExpressions.RegexOptions]::Multiline
+        )
+    }
+    else {
+        $sectionText = $sectionText.TrimEnd() + "`r`n$Key=$Value"
+    }
+
+    return $Text.Remove($section.Index, $section.Length).Insert($section.Index, $sectionText)
+}
+
+function Find-Backup {
+    if (-not (Test-Path $backupDir)) {
+        return $null
+    }
+
+    return Get-ChildItem $backupDir -Filter "GameUserSettings_*.ini" |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1
+}
+
+if ($Restore) {
+    $backup = Find-Backup
+    if (-not $backup) {
+        throw "No backup found in $backupDir"
+    }
+
+    if (-not (Test-Path $configDir)) {
+        New-Item -ItemType Directory -Path $configDir -Force | Out-Null
+    }
+
+    Copy-Item $backup.FullName $configPath -Force
+    Write-Host "Restored Fortnite settings from $($backup.FullName)" -ForegroundColor Green
+    return
+}
+
+if ($BackupOnly) {
+    if (-not (Test-Path $configPath)) {
+        throw "Fortnite settings file was not found: $configPath"
+    }
+
+    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+    $stamp = Get-Date -Format "yyyyMMdd_HHmmss_fff"
+    $backupPath = Join-Path $backupDir "GameUserSettings_$stamp.ini"
+    Copy-Item $configPath $backupPath -Force
+    Write-Host "Created settings backup: $backupPath" -ForegroundColor Green
+    return
+}
+
+New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+New-Item -ItemType Directory -Path $configDir -Force | Out-Null
+
+$text = ""
+if (Test-Path $configPath) {
+    $text = Get-Content $configPath -Raw
+    $stamp = Get-Date -Format "yyyyMMdd_HHmmss_fff"
+    Copy-Item $configPath (Join-Path $backupDir "GameUserSettings_$stamp.ini") -Force
+}
+
+$quality = if ($Preset -eq "Low") { "1" } else { "2" }
+$presetRenderScale = if ($Preset -eq "Low") { 75 } else { 85 }
+$resolutionQuality = if ($RenderScale -eq 0) { $presetRenderScale } else { $RenderScale }
+$shadowQualityValue = if ($ShadowQuality -eq -1) { $quality } else { "$ShadowQuality" }
+$textureQualityValue = if ($TextureQuality -eq -1) { $quality } else { "$TextureQuality" }
+$effectsQualityValue = if ($EffectsQuality -eq -1) { $quality } else { "$EffectsQuality" }
+$fullscreenModeValue = switch ($WindowMode) {
+    "Fullscreen" { "0" }
+    "Borderless" { "1" }
+    "Windowed" { "2" }
+}
+$vsyncValue = if ($VSync) { "True" } else { "False" }
+
+$text = Set-IniKey $text "/Script/Engine.GameUserSettings" "bUseVSync" $vsyncValue
+$text = Set-IniKey $text "/Script/Engine.GameUserSettings" "bSmoothFrameRate" "False"
+$text = Set-IniKey $text "/Script/Engine.GameUserSettings" "bUseDynamicResolution" "False"
+$text = Set-IniKey $text "/Script/Engine.GameUserSettings" "FrameRateLimit" "$FrameRateLimit.000000"
+$text = Set-IniKey $text "/Script/Engine.GameUserSettings" "PreferredFullscreenMode" $fullscreenModeValue
+$text = Set-IniKey $text "/Script/Engine.GameUserSettings" "FullscreenMode" $fullscreenModeValue
+
+$text = Set-IniKey $text "ScalabilityGroups" "sg.ResolutionQuality" $resolutionQuality
+$text = Set-IniKey $text "ScalabilityGroups" "sg.ViewDistanceQuality" $quality
+$text = Set-IniKey $text "ScalabilityGroups" "sg.AntiAliasingQuality" $quality
+$text = Set-IniKey $text "ScalabilityGroups" "sg.ShadowQuality" $shadowQualityValue
+$text = Set-IniKey $text "ScalabilityGroups" "sg.PostProcessQuality" $quality
+$text = Set-IniKey $text "ScalabilityGroups" "sg.TextureQuality" $textureQualityValue
+$text = Set-IniKey $text "ScalabilityGroups" "sg.EffectsQuality" $effectsQualityValue
+$text = Set-IniKey $text "ScalabilityGroups" "sg.FoliageQuality" $quality
+$text = Set-IniKey $text "ScalabilityGroups" "sg.ShadingQuality" $quality
+
+Set-Content -Path $configPath -Value $text -Encoding ASCII
+
+Write-Host "Applied $Preset FPS preset to:" -ForegroundColor Cyan
+Write-Host $configPath
+Write-Host "Frame limit: $FrameRateLimit FPS"
+Write-Host "Resolution scale: $resolutionQuality%"
+Write-Host "Window mode: $WindowMode"
+Write-Host "VSync: $vsyncValue"
+Write-Host "Backup folder: $backupDir"
+
+if ($LaunchFortnite) {
+    Start-Process "com.epicgames.launcher://apps/Fortnite?action=launch&silent=false"
+}
